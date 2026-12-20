@@ -158,6 +158,22 @@ function collectPngIdat(buf) {
   return z;
 }
 
+// 检测 APNG 动画块。APNG 的 IDAT 只含第 0 帧，其余帧数据在 fdAT 里，
+// 而本模块的像素流判据只读 IDAT —— 对 APNG 而言该判据仅覆盖首帧，
+// 结论不能推广到整张图，故需要单独标记供报告提示。
+function hasApngChunks(buf) {
+  let off = 8;
+  while (off + 8 <= buf.length) {
+    const len = u32be(buf, off);
+    const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+    if (off + 8 + len > buf.length) break;
+    if (type === "acTL" || type === "fcTL" || type === "fdAT") return true;
+    if (type === "IEND") break;
+    off += 12 + len;
+  }
+  return false;
+}
+
 // zlib 流解压（RFC 1950）：与 pngChunks.js / stegoImage2.js 的 _inflateZlib 同范式
 function inflateZlibStream(zb, maxOutput) {
   if (!zb || zb.length < 6) throw new Error("zlib 数据过短");
@@ -229,12 +245,19 @@ function probePngIdat(buf, MAX = 8192) {
     let validRows = 0;
     for (let r = 0; r < h; r++) { const f = raw[r * stride]; if (f >= 0 && f <= 4) validRows++; }
     if (validRows !== h) continue;
-    if (wMax === curW && h === curH) continue; // 与声明相同，不算「恢复」
+    // 声明尺寸本身也是合法解，保留为候选并打 declared 标记，供报告与排序识别。
+    // 早先直接 continue 剔除，会让「正常文件」只剩伪解、进而被误判为需要修复。
+    const declared = (wMax === curW && h === curH);
     // width 取区间上界（最接近 rowBytes×8/bitsPerPixel 的整数解）；
     // 低位深下真实宽度可能是区间内任意值，widthMin 供报告与人工判断参考。
-    cands.push({ width: wMax, widthMin: wMin, height: h, validRows, totalRows: h });
+    cands.push({ width: wMax, widthMin: wMin, height: h, validRows, totalRows: h, declared });
   }
-  return { rawLen: n, expectedLen, consistent, bitsPerPixel, widthAmbiguous: bitsPerPixel < 8, cands };
+  return {
+    rawLen: n, expectedLen, consistent, bitsPerPixel,
+    widthAmbiguous: bitsPerPixel < 8,
+    isApng: hasApngChunks(buf),
+    cands,
+  };
 }
 
 // 修复宽高并同步重算 IHDR CRC。
@@ -625,6 +648,11 @@ function formatPngRecoverReport(buf) {
   if (probe) {
     lines.push(`IDAT 像素流: ${probe.rawLen} 字节，声明尺寸需要 ${probe.expectedLen} 字节`
       + `（每像素 ${probe.bitsPerPixel} bit）→ ${probe.consistent ? "一致" : "不一致（宽高已被篡改）"}`);
+    if (probe.isApng) {
+      lines.push("注意：检测到 APNG 动画块（acTL/fcTL/fdAT）。IDAT 仅含首帧，"
+        + "本判据只覆盖首帧像素流，结论不能推广到其余帧；"
+        + "如需逐帧分析请用 StegSolve 帧浏览。");
+    }
   }
 
   // ---- 路径 1：CRC 不符 → 原有 CRC 爆破（判据可靠，优先） ----

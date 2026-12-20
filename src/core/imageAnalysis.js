@@ -43,6 +43,7 @@ import { getOp } from "./registry.js";
 // 宽高修复直出下载要用到这三个 op。显式副作用导入，保证不依赖 main.js 的导入顺序
 // （否则单独引用本模块（测试/Worker）时 getOp 会拿不到，静默退化成一个下载卡片都没有）。
 import "./imagefix.js";        // pngSizeRecover / bmpSizeRecover
+import { probePngIdat } from "./imagefix.js"; // PNG 宽高门槛判别用（与 op 同一份实现）
 import { jpegParse, countMcus } from "./jpgSizeRecover.js"; // jpgSizeRecover + 判别用
 // JPEG / GIF 走浏览器 canvas 解码（PNG/BMP 无需，走上面自包含解码）。
 // openPixelFrameStream → 逐帧产出 decoded，处理完即可 releaseDecoded 释放像素。
@@ -822,6 +823,23 @@ function jpegSizeChangeIsMeaningful(bytes) {
   return Math.abs(trueH - sof.height) >= 8 * vmax;
 }
 
+// PNG 的宽高门槛：声明尺寸与 IDAT 像素流长度物理吻合时，文件没有被篡改，
+// 拖入路径不应产出「宽高修复」卡 —— 否则正常文件会被静默改坏。
+//
+// 判据与 op 同一份实现（probePngIdat），不是另写一套：
+//   n === height × (rowBytes(width) + 1)   成立即视为未篡改。
+// 出题人「改宽高 + 重算 CRC」时像素流长度必然对不上声明尺寸（consistent=false），
+// 该判据照样放行，misc34 类题不受影响。
+//
+// probe 不可用（IDAT 缺失/解压失败/隔行图）时返回 true，交给 op 自己判断，
+// 不在这里静默放行 —— 未执行的判据不能当成「通过」。
+function pngSizeChangeIsMeaningful(bytes) {
+  let probe;
+  try { probe = probePngIdat(bytes); } catch (_) { return true; }
+  if (!probe) return true;              // 判据未覆盖 → 交给 op
+  return !probe.consistent;             // 一致 = 未篡改 = 不产出修复卡
+}
+
 // 一把梭只给判定与修复图：报告正文里的整段 base64 对用户是噪音（还极长），
 // 统一剥掉「修复后 base64」段，文件本体走下方预览/下载。
 function stripEmbeddedBase64(text) {
@@ -846,6 +864,7 @@ function buildSizeRecoverSections(bytes, name) {
     const op = getOp(opId);
     if (!op || typeof op.run !== "function") continue;
     if (opId === "jpgSizeRecover" && !jpegSizeChangeIsMeaningful(bytes)) continue;
+    if (opId === "pngSizeRecover" && !pngSizeChangeIsMeaningful(bytes)) continue;
     let r;
     try {
       r = op.run("", { rawBytes: bytes });
